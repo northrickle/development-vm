@@ -15,6 +15,9 @@
     - name: Configure system users and shared workspace
       ansible.builtin.import_tasks: tasks/system.yml
 
+    - name: Configure rootless Docker for agent
+      ansible.builtin.import_tasks: tasks/docker.yml
+
     - name: Configure shared development preferences for both accounts
       ansible.builtin.include_tasks: tasks/account.yml
       loop:

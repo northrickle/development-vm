@@ -1,0 +1,217 @@
+---
+- name: Check that the system Docker units are inactive
+  ansible.builtin.command: "systemctl show --property=ActiveState --value {{ item }}"
+  loop:
+    - docker.service
+    - docker.socket
+  register: docker_system_unit
+  changed_when: false
+  failed_when: docker_system_unit.rc != 0 or docker_system_unit.stdout not in ['inactive', 'failed']
+  check_mode: false
+
+- name: Look for local Docker unit files
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ item }}"
+    follow: false
+  loop:
+    - docker.service
+    - docker.socket
+  register: docker_local_units
+
+- name: Require local Docker units to be withdrawn before masking
+  ansible.builtin.assert:
+    that: not item.stat.exists or (item.stat.islnk and item.stat.lnk_source == '/dev/null')
+    fail_msg: "Back up and move /etc/systemd/system/{{ item.item }} out of the systemd unit directory, then run sudo systemctl daemon-reload before retrying."
+  loop: "{{ docker_local_units.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Look up agent account UID
+  ansible.builtin.getent:
+    database: passwd
+    key: agent
+  when: not ansible_check_mode
+
+- name: Check subordinate ID ranges for agent
+  ansible.builtin.command:
+    argv:
+      - awk
+      - "-F:"
+      - "-v"
+      - "agent_uid={{ ansible_facts.getent_passwd['agent'][1] }}"
+      - '($1 == "agent" || $1 == agent_uid) && $3 >= 65536 { found = 1 } END { exit !found }'
+      - "{{ item }}"
+  loop:
+    - /etc/subuid
+    - /etc/subgid
+  register: docker_subordinate_ids
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Require subordinate ID ranges for rootless Docker
+  ansible.builtin.assert:
+    that: item.rc == 0
+    fail_msg: "Allocate an unused range of at least 65536 subordinate IDs for agent in {{ item.item }}."
+  loop: "{{ docker_subordinate_ids.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not ansible_check_mode
+
+- name: Install Docker build and rootless dependencies
+  ansible.builtin.apt:
+    name:
+      - docker.io
+      - docker-buildx
+      - apparmor
+      - dbus-user-session
+      - kmod
+      - uidmap
+      - rootlesskit
+      - slirp4netns
+    state: present
+    install_recommends: false
+    fail_on_autoremove: true
+    force_apt_get: true
+    policy_rc_d: 101
+
+- name: Check the existing rootless context before changing Docker units
+  become_user: agent
+  environment:
+    HOME: /home/agent
+  ansible.builtin.command: /usr/bin/docker context inspect rootless
+  register: docker_existing_context
+  changed_when: false
+  failed_when: docker_existing_context.rc not in [0, 1]
+  when: not ansible_check_mode
+
+- name: Require the existing rootless context to use the managed socket
+  ansible.builtin.assert:
+    that: >-
+      (docker_existing_context.stdout | from_json | first).Endpoints.docker.Host
+      == 'unix:///run/user/' ~ ansible_facts.getent_passwd['agent'][1] ~ '/docker.sock'
+    fail_msg: "The rootless context points to a different Docker socket. Follow the README steps to export and remove the old context as agent before retrying."
+  when: not ansible_check_mode and docker_existing_context.rc == 0
+
+- name: Configure Docker services for rootless operation
+  when: not ansible_check_mode
+  vars:
+    docker_netfilter_modules: >-
+      {{ ['ip_tables', 'iptable_nat'] if 'legacy' in docker_iptables_version.stdout else ['nf_tables'] }}
+  block:
+    - name: Mask system Docker units
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        masked: true
+      loop:
+        - docker.service
+        - docker.socket
+
+    - name: Detect the selected iptables backend
+      ansible.builtin.command: /usr/sbin/iptables --version
+      register: docker_iptables_version
+      changed_when: false
+
+    - name: Load the netfilter modules required by rootless Docker
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/modprobe
+          - "{{ item }}"
+      loop: "{{ docker_netfilter_modules }}"
+      changed_when: false
+
+    - name: Load the Docker netfilter modules at boot
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/docker-rootless.conf
+        content: "{{ docker_netfilter_modules | join('\n') }}\n"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Create the rootless setup executable directory
+      ansible.builtin.file:
+        path: /usr/local/lib/docker-rootless
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # The setup tool resolves the Docker CLI beside dockerd-rootless.sh.
+    # Ubuntu installs them in separate directories.
+    - name: Place the Docker CLI and rootless helper together for setup
+      ansible.builtin.file:
+        src: "{{ item }}"
+        dest: "/usr/local/lib/docker-rootless/{{ item | basename }}"
+        state: link
+        owner: root
+        group: root
+      loop:
+        - /usr/bin/docker
+        - /usr/share/docker.io/contrib/dockerd-rootless.sh
+
+    - name: Enable the agent user manager at boot
+      ansible.builtin.command:
+        cmd: loginctl enable-linger agent
+        creates: /var/lib/systemd/linger/agent
+
+    - name: Start the agent systemd user manager
+      ansible.builtin.systemd_service:
+        name: "user@{{ ansible_facts.getent_passwd['agent'][1] }}.service"
+        state: started
+
+    - name: Configure Docker under the agent account
+      become_user: agent
+      vars:
+        docker_agent_runtime: "/run/user/{{ ansible_facts.getent_passwd['agent'][1] }}"
+      environment:
+        HOME: /home/agent
+        PATH: /usr/local/lib/docker-rootless:/usr/bin:/bin
+        XDG_RUNTIME_DIR: "{{ docker_agent_runtime }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path={{ docker_agent_runtime }}/bus"
+      block:
+        - name: Install the rootless Docker user service
+          ansible.builtin.command:
+            cmd: /usr/share/docker.io/contrib/dockerd-rootless-setuptool.sh install
+            creates: /home/agent/.config/systemd/user/docker.service
+
+        - name: Enable and start the rootless Docker user service
+          ansible.builtin.systemd_service:
+            name: docker.service
+            scope: user
+            enabled: true
+            state: started
+
+        - name: Look up the rootless Docker context
+          ansible.builtin.command: docker context inspect rootless
+          register: docker_rootless_context
+          changed_when: false
+          failed_when: docker_rootless_context.rc not in [0, 1]
+
+        - name: Create the rootless Docker context if missing
+          ansible.builtin.command:
+            argv:
+              - docker
+              - context
+              - create
+              - rootless
+              - --docker
+              - "host=unix://{{ docker_agent_runtime }}/docker.sock"
+          when: docker_rootless_context.rc != 0
+
+        - name: Confirm the rootless context uses the agent socket
+          ansible.builtin.command: docker context inspect rootless
+          register: docker_rootless_endpoint
+          changed_when: false
+          failed_when: >-
+            docker_rootless_endpoint.rc != 0 or
+            (docker_rootless_endpoint.stdout | from_json | first).Endpoints.docker.Host
+            != 'unix://' ~ docker_agent_runtime ~ '/docker.sock'
+
+        - name: Read the active Docker context for agent
+          ansible.builtin.command: docker context show
+          register: docker_active_context
+          changed_when: false
+
+        - name: Select the rootless Docker context for agent
+          ansible.builtin.command: docker context use rootless
+          when: docker_active_context.stdout != 'rootless'

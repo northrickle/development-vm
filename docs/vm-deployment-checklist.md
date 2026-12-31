@@ -32,16 +32,24 @@ patch release became available.
 
 ## 3. Check accounts and project workflow
 
+Before running the checks below, change to a shared project directory under
+`/srv/projects` that both `developer` and `agent` can access. `agent-run` starts
+in the caller's current directory.
+
 | Check | Expected result |
 |---|---|
 | `stat -c '%a %U %G' /home/developer` | `700 developer developer` |
 | `sudo -u agent test -r /home/developer/dev-environment/README.md` | Fails |
-| `id agent` and effective sudo permissions | No sudo or container administration |
+| `id agent` and effective sudo permissions | No sudo or membership in the `docker` group |
+| `agent-run docker info --format '{{json .SecurityOptions}}'` | Includes `name=rootless` |
 | SSH login as `agent` | Denied |
 | SSH login as `developer` | Works |
 | SSH agent variables inside `agent-run` | Absent |
 | `agent-run node --version` | Node 24 |
 | `agent-run /home/agent/.local/bin/codex --version` | Native Codex installed for agent |
+
+From a project with a Dockerfile, run `agent-run docker build -t project-image .`
+and verify that `agent-run docker image inspect project-image:latest` succeeds.
 
 ### Shared Git and launcher
 

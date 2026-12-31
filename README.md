@@ -193,6 +193,25 @@ Before deployment:
 - [ ] Verify SSH connectivity and keep the VM console available.
 - [ ] Review the playbook and local Git identity values.
 
+#### Docker prerequisites on an existing VM
+
+Ansible configures rootless Docker for `agent` and masks the system Docker units
+across reboots. Existing containers, images, and volumes stay in the system
+Docker data store. Plan any migration before deployment.
+
+- If system Docker is active, run `sudo systemctl stop docker.socket docker.service`.
+  Back up and move any local `docker.service` or `docker.socket` files or links
+  out of `/etc/systemd/system`, keeping existing masks. Then run
+  `sudo systemctl daemon-reload`.
+- If Docker CE is installed, resolve the conflict between its `containerd.io`
+  and Ubuntu's `containerd` before deployment. Ansible aborts if APT would remove packages.
+- If an existing `rootless` context points elsewhere than
+  `/run/user/<agent-uid>/docker.sock`, export it privately as `agent`, switch to
+  the default context, and remove the old context before rerunning Ansible.
+- If `agent` already exists, ensure it has a free, non-overlapping allocation
+  of at least 65,536 IDs in each of `/etc/subuid` and `/etc/subgid`. Use
+  `usermod --add-subuids` or `--add-subgids` to add missing ranges.
+
 ```bash
 cd /home/developer/dev-environment/ansible
 ansible-playbook site.yml -K
@@ -356,6 +375,12 @@ requirements to Ansible tasks.
 
 For host browser access, bind the application to the VM interface. Reachability
 depends on network and firewall settings.
+
+### Build a Docker image
+
+From a project directory containing a Dockerfile, run
+`docker build -t project-image .` as `agent`, or prefix it with `agent-run`
+from the developer shell.
 
 ### Troubleshooting: Shared project file permissions
 
