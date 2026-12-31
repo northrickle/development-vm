@@ -13,9 +13,6 @@ I keep this repository as a backup of my setup and share it as a reference for
 anyone curious about how I work. Maintenance and testing focus on my own Ubuntu
 and Codex workflow.
 
-First create the VM and configure SSH and Git access, then run the playbook and
-verify the environment.
-
 The project manages Ubuntu configuration. Windows 11 with Hyper-V and Zed are
 optional host and editor examples, outside the managed scope.
 
@@ -28,10 +25,12 @@ administer Ubuntu, review changes, commit, push, and deploy.
 |---|---|
 | Create an environment | [Setup](#setup) |
 | Work on a project | [Daily work](#daily-work) |
-| Fix shared file permissions | [Shared project file permissions](#troubleshooting-shared-project-file-permissions) |
+| Fix shared file permissions | [Shared project file permissions](#shared-project-file-permissions) |
 | Configure shared agent rules | [Agent instructions](#agent-instructions) |
 | Update tools or deploy changes | [Maintenance](#maintenance) |
 | Verify a deployment | [VM deployment checklist](docs/vm-deployment-checklist.md) |
+| Diagnose a stalled Codex session | [Codex stays on Working](#codex-stays-on-working) |
+| Understand security terminology | [Glossary](GLOSSARY.md) |
 | Check operational safety | [Operational safety](SAFETY.md) |
 
 ## Responsibilities
@@ -54,13 +53,9 @@ ignored local variables.
 Run the steps in order. Host-specific commands are marked; after SSH is ready,
 run Ubuntu commands as `developer` unless a step says otherwise.
 
-1. Create the VM and install Ubuntu.
-2. Configure SSH access from the host to the VM.
-3. Clone this repository into the protected developer checkout.
-4. Configure local values and run Ansible.
-5. Reconnect and create a project.
-
-**Complete when:** Ansible reports no failures and the manual deployment checks pass.
+Steps 1–3 cover Ubuntu and SSH access. Steps 4–7 prepare the protected
+checkout and run Ansible. Steps 8–9 verify access to a shared project and
+start your first Codex session.
 
 ### 1. Create the VM
 
@@ -113,10 +108,11 @@ this part if the Ubuntu installer already added the key.
 install -d -m 700 ~/.ssh
 touch ~/.ssh/authorized_keys
 chmod 600 ~/.ssh/authorized_keys
-vim ~/.ssh/authorized_keys
+cat >> ~/.ssh/authorized_keys
 ```
 
-Paste the public key on its own line and save. Use the VM console to display the
+Press Enter to start a new line, paste the public key, then press Enter and
+Ctrl+D to finish. Use the VM console to display the
 server's SSH fingerprint:
 
 ```bash
@@ -146,7 +142,7 @@ readlink -f /usr/bin/sudo
 The last command must print **`/usr/bin/sudo.ws`**. Then install the bootstrap tools:
 
 ```bash
-sudo apt install python3 ansible git
+sudo apt install python3 ansible git vim
 ```
 
 This switch is a manual prerequisite, not a playbook task. See the [Ubuntu sudo documentation](https://ubuntu.com/server/docs/how-to/security/user-management/#sudo-rs).
@@ -188,21 +184,20 @@ vim group_vars/local.yml
 `/home/developer/dev-environment`. Coding agents can prepare changes and run
 local checks without deploying them.
 
-Before deployment:
+Keep the VM console available and review the playbook and local Git identity.
 
-- [ ] Verify SSH connectivity and keep the VM console available.
-- [ ] Review the playbook and local Git identity values.
+**Existing VM:** Ansible configures rootless Docker for `agent` and masks the
+system Docker units. Review the [Docker prerequisites](docs/vm-deployment-checklist.md#docker-prerequisites-on-an-existing-vm)
+before proceeding, especially if you have existing containers or volumes.
 
 ```bash
 cd /home/developer/dev-environment/ansible
+ansible-playbook --syntax-check site.yml
 ansible-playbook site.yml -K
 ```
 
-1. Enter the developer's sudo password.
-2. Wait for **`failed=0` and `unreachable=0`** in the recap.
-3. Perform the [VM deployment checklist](docs/vm-deployment-checklist.md).
-
-**Done when:** the playbook succeeds and the manual account and workflow checks pass.
+Enter the developer's sudo password when prompted. Continue when the recap
+shows **`failed=0` and `unreachable=0`**.
 
 ### 8. Reconnect
 
@@ -224,7 +219,7 @@ Check that your groups include `projects`:
 id -nG
 ```
 
-### 9. Create Your First Project
+### 9. Start Your First Codex Session
 
 **Inside Ubuntu as `developer`:**
 
@@ -234,7 +229,29 @@ cd /srv/projects/first-project
 git init
 ```
 
-Your first project is ready. Its files live in Ubuntu and are accessible to both `developer` and `agent`.
+From this shared directory, check the account and working directory:
+
+```bash
+agent-run whoami
+agent-run pwd
+```
+
+Expect `agent` and `/srv/projects/first-project`. The Codex launcher runs with
+full access to that account and skips approval prompts. Review the
+[account limits](#accounts-and-credentials) before starting.
+
+Sign in to Codex through `agent-run` and start a named terminal:
+
+```bash
+agent-run /home/agent/.local/bin/codex login
+codex-agent main
+```
+
+Once Codex opens, press `Ctrl+b`, then `d` to detach. Run `codex-agent main`
+again from the same directory. You should see the same session.
+
+Finish the [deployment checks](docs/vm-deployment-checklist.md#2-verify-the-deployment)
+to verify repeatability, permissions, Docker, and network access.
 
 ## Daily work
 
@@ -299,21 +316,6 @@ Opening the same saved conversation in separate terminals can cause a writer con
 Processes started outside these launchers are not migrated into tmux.
 Close them normally before resuming their conversations in managed terminals.
 
-### Troubleshooting: Codex stays on `Working`
-
-After sleep or a network change, Codex can remain on `Working` for about five
-minutes before retrying a stalled WebSocket request. Reconnecting with
-`codex-agent` attaches to the existing process; it does not reset its connections.
-See [upstream issue #17003](https://github.com/openai/codex/issues/17003).
-
-Press `Esc` to interrupt. If subsequent messages still hang, try `/new` and a
-short prompt. The previous conversation remains available through `resume`.
-If a new conversation works but resuming the old one still hangs after a process
-restart, this narrows the problem to the old conversation's context or recovery
-path; it does not establish that its saved history is corrupt. Large contexts,
-particularly those containing images, can also fail during WebSocket replay;
-see [upstream issue #58497](https://github.com/openai/codex/issues/58497).
-
 ### Authenticate tools
 
 All three tools use native installations under `agent`, independently of Node and npm. Complete authentication interactively
@@ -357,28 +359,11 @@ requirements to Ansible tasks.
 For host browser access, bind the application to the VM interface. Reachability
 depends on network and firewall settings.
 
-### Troubleshooting: Shared project file permissions
+### Build a Docker image
 
-If either account gets `Permission denied`, inspect the affected file:
-
-```bash
-file=path/to/file
-stat -c '%A %U:%G %n' -- "$file"
-getfacl -- "$file"
-```
-
-For a regular, non-executable file meant to be shared, correct the group with
-`sudo chgrp projects -- "$file"` or, if the owner also needs correcting,
-`sudo chown OWNER:projects -- "$file"` with the intended owner. After reviewing
-the existing ACL entries, restore group read and write access:
-
-```bash
-sudo setfacl -m g:projects:rw -- "$file"
-sudo chmod 0660 -- "$file"
-```
-
-If the problem returns, check whether the tool recreates the file with mode
-`0600`. Configure it to create shared outputs with mode `0660`.
+From a project directory containing a Dockerfile, run
+`docker build -t project-image .` as `agent`, or prefix it with `agent-run`
+from the developer shell.
 
 ### Publish changes
 
@@ -454,22 +439,6 @@ Custom Codex homes and instruction overrides are not managed. See
 [Claude Code skills](https://code.claude.com/docs/en/skills), and
 [Antigravity discovery](https://antigravity.google/docs/customization-discovery).
 
-## Validation
-
-From this repository, run checks without deploying:
-
-```bash
-python3 -m unittest discover -s tests
-```
-
-The checks validate configuration, launcher arguments, account privileges, and
-real tmux reconnect behavior using harmless stand-ins for all three agents.
-The reconnect test requires tmux. Checks do not change services or deploy Ansible.
-
-After deployment, follow [VM deployment checklist](docs/vm-deployment-checklist.md) and, if used, the optional
-[Windows 11 host example](docs/examples/hyper-v-host.md). Verify each tool starts and reads the shared documentation skill.
-**Deployment to a reference VM remains unverified.**
-
 ## Maintenance
 
 ### Change configuration
@@ -492,6 +461,7 @@ After deployment, follow [VM deployment checklist](docs/vm-deployment-checklist.
 
 ### Update tools
 
+Before updating an existing VM, review the [Docker prerequisites](docs/vm-deployment-checklist.md#docker-prerequisites-on-an-existing-vm).
 Inside Ubuntu, as `developer`, from the reviewed protected checkout:
 
 ```bash
@@ -504,9 +474,12 @@ Codex uses the [official standalone installer](https://developers.openai.com/cod
 Antigravity and Claude Code are installed only when missing and use their upstream
 auto-updaters. See [Claude Code setup](https://code.claude.com/docs/en/setup).
 
-After a successful run, check versions:
+After a successful run, switch to a shared project before checking versions.
+`agent-run` preserves the current directory, and `agent` cannot enter the
+protected checkout. Substitute an existing shared project if needed.
 
 ```bash
+cd /srv/projects/first-project
 agent-run node --version
 agent-run /home/agent/.local/bin/codex --version
 agent-run /home/agent/.local/bin/agy --version
@@ -517,6 +490,64 @@ Restart CLI processes to use updates. Reconnecting to tmux preserves the running
 process and its existing version. Project dependencies and OS packages require
 separate maintenance. Fresh installations may select newer upstream releases,
 while Node.js stays on major version 24; repeated runs do not guarantee identical versions.
+
+## Validation
+
+For the full local suite, use Python 3 with PyYAML, Bash, Git, and tmux.
+On Ubuntu, the corresponding packages are `python3`, `python3-yaml`, `bash`,
+`git`, and `tmux`. Run from the repository root:
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+The checks validate configuration, launcher arguments, account privileges, and
+real tmux reconnect behavior using harmless stand-ins for all three agents.
+Without tmux, the reconnect test is skipped. Checks do not change services or deploy Ansible.
+
+After deployment, follow [VM deployment checklist](docs/vm-deployment-checklist.md) and, if used, the optional
+[Windows 11 host example](docs/examples/hyper-v-host.md). Verify each tool starts and reads the shared documentation skill.
+**Deployment to a reference VM remains unverified.**
+
+## Troubleshooting
+
+### Codex stays on `Working`
+
+After sleep or a network change, Codex can remain on `Working` for about five
+minutes before retrying a stalled WebSocket request. Reconnecting with
+`codex-agent` attaches to the existing process; it does not reset its connections.
+See [upstream issue #17003](https://github.com/openai/codex/issues/17003).
+
+Press `Esc` to interrupt. If subsequent messages still hang, try `/new` and a
+short prompt. The previous conversation remains available through `resume`.
+If a new conversation works but resuming the old one still hangs after a process
+restart, this narrows the problem to the old conversation's context or recovery
+path; it does not establish that its saved history is corrupt. Large contexts,
+particularly those containing images, can also fail during WebSocket replay;
+see [upstream issue #58497](https://github.com/openai/codex/issues/58497).
+
+### Shared project file permissions
+
+If either account gets `Permission denied`, inspect the affected file:
+
+```bash
+file=path/to/file
+stat -c '%A %U:%G %n' -- "$file"
+getfacl -- "$file"
+```
+
+For a regular, non-executable file meant to be shared, correct the group with
+`sudo chgrp projects -- "$file"` or, if the owner also needs correcting,
+`sudo chown OWNER:projects -- "$file"` with the intended owner. After reviewing
+the existing ACL entries, restore group read and write access:
+
+```bash
+sudo setfacl -m g:projects:rw -- "$file"
+sudo chmod 0660 -- "$file"
+```
+
+If the problem returns, check whether the tool recreates the file with mode
+`0600`. Configure it to create shared outputs with mode `0660`.
 
 ## Security and limitations
 
