@@ -15,26 +15,52 @@ The coding agent prepares repository changes and static checks only.
 - [ ] Review the playbook and ignored local Git identity values.
 - [ ] Verify SSH connectivity; keep the VM console available.
 
-## 2. Apply reviewed changes
+### Docker prerequisites on an existing VM
+
+Ansible configures rootless Docker for `agent` and masks the system Docker units
+across reboots. Existing containers, images, and volumes stay in the system
+Docker data store. Plan any migration before deployment.
+
+- If system Docker is active, run `sudo systemctl stop docker.socket docker.service`.
+  Back up and move any local `docker.service` or `docker.socket` files or links
+  out of `/etc/systemd/system`, keeping existing masks. Then run
+  `sudo systemctl daemon-reload`.
+- If Docker CE is installed, resolve the conflict between its `containerd.io`
+  and Ubuntu's `containerd` before deployment. Ansible aborts if APT would remove packages.
+- If an existing `rootless` context points elsewhere than
+  `/run/user/<agent-uid>/docker.sock`, export it privately as `agent`, switch to
+  the default context, and remove the old context before rerunning Ansible.
+- If `agent` already exists, ensure it has a free, non-overlapping allocation
+  of at least 65,536 IDs in each of `/etc/subuid` and `/etc/subgid`. Use
+  `usermod --add-subuids` or `--add-subgids` to add missing ranges.
+
+## 2. Verify the deployment
+
+For a fresh VM, complete [Setup through the first Codex session](../README.md#setup).
+For an update, follow [Update tools](../README.md#update-tools) and reconnect
+to refresh group membership and shell settings.
+
+Repeat the playbook with the same configuration as `developer`:
 
 ```bash
 cd /home/developer/dev-environment/ansible
-ansible-playbook --syntax-check site.yml
 ansible-playbook site.yml -K
 ```
 
-1. Wait for a successful recap.
-2. Reconnect to refresh group membership and shell settings.
-3. Repeat the playbook with the same configuration.
-
-**Expected:** no changes, unless an upstream Node
-patch release became available.
+Expect `failed=0` and `unreachable=0`. With unchanged inputs and upstream
+versions, expect `changed=0`. If tasks report changes, compare the installed
+NVM, Node.js, and Codex versions across runs and investigate any unexplained
+changes.
 
 ## 3. Check accounts and project workflow
 
-Before running the checks below, change to a shared project directory under
-`/srv/projects` that both `developer` and `agent` can access. `agent-run` starts
-in the caller's current directory.
+Change to a shared project before running `agent-run`. It starts in the
+caller's directory, and `agent` cannot enter the protected checkout.
+Use the project from setup or substitute another shared directory.
+
+```bash
+cd /srv/projects/first-project
+```
 
 | Check | Expected result |
 |---|---|
